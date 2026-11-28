@@ -1,9 +1,11 @@
 """Logic for JP Game Box. No GUI code here, so it can be tested anywhere."""
+import filecmp
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -36,7 +38,7 @@ def check_library_path(path):
 
 def create_library(root):
     root = Path(root)
-    for name in ("Games", "Sandbox", "SaveBackups", "Tools"):
+    for name in ("Games", "Sandbox", "SaveBackups", "Tools", "Discs"):
         (root / name).mkdir(parents=True, exist_ok=True)
     return root
 
@@ -106,17 +108,144 @@ def extract_zip(archive, dest, password=""):
     return dest
 
 
-def copy_folder(source, games_dir):
+def copy_folder(source, games_dir, name=None):
     source, games_dir = Path(source).resolve(), Path(games_dir).resolve()
     if source == games_dir or source in games_dir.parents or games_dir in source.parents:
         raise AppError("Choose a game folder outside the library.")
-    dest = unique_dir(games_dir, source.name)
+    dest = unique_dir(games_dir, name or source.name)
     try:
         shutil.copytree(source, dest)
+        for f in dest.rglob("*"):  # files copied from a disc arrive read-only
+            if f.is_file():
+                f.chmod(f.stat().st_mode | stat.S_IWRITE)
     except OSError:
         shutil.rmtree(dest, ignore_errors=True)
         raise
     return dest
+
+
+# ---------- disc images ----------
+
+UNSUPPORTED_DISCS = (".mdf", ".mds", ".bin", ".cue", ".img", ".ccd", ".nrg")
+
+
+def classify(path):
+    """What kind of thing was dropped on the window."""
+    path = Path(path)
+    if path.is_dir():
+        return "folder"
+    suffix = path.suffix.lower()
+    if suffix in (".iso", ".zip", ".exe"):
+        return suffix[1:]
+    return "disc" if suffix in UNSUPPORTED_DISCS else None
+
+
+def store_disc(iso, root):
+    """Keep a copy of the disc image in the library so it can be remounted."""
+    iso, discs = Path(iso), Path(root) / "Discs"
+    if iso.resolve().parent == discs.resolve():
+        return iso
+    dest, n = discs / iso.name, 2
+    while dest.exists():
+        if filecmp.cmp(iso, dest, shallow=False):
+            return dest
+        dest, n = discs / f"{iso.stem} ({n}){iso.suffix}", n + 1
+    part = dest.with_name(dest.name + ".part")
+    try:
+        shutil.copyfile(iso, part)
+        part.rename(dest)
+    finally:
+        part.unlink(missing_ok=True)
+    return dest
+
+
+def _powershell(script, iso):
+    # The path travels in an environment variable, so it is never parsed as code.
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+         "$ErrorActionPreference='Stop'; " + script],
+        env={**os.environ, "JPGB_ISO": str(iso)}, capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()[:500]
+        raise AppError(f"Windows could not open the disc image:\n{detail}")
+    return result.stdout.decode(errors="replace").strip()
+
+
+MOUNT_SCRIPT = (
+    "$i = Get-DiskImage -ImagePath $env:JPGB_ISO; $was = $i.Attached; "
+    "if (-not $was) { $i = Mount-DiskImage -ImagePath $env:JPGB_ISO -PassThru }; "
+    "$l = $null; for ($n = 0; $n -lt 20 -and -not $l; $n++) { "
+    "$l = ($i | Get-Volume).DriveLetter; if (-not $l) { Start-Sleep -Milliseconds 250 } }; "
+    'Write-Output "$l|$was"')
+
+
+def mount_iso(iso):
+    """Mount with Windows' own tool. Returns (drive root, whether we mounted it)."""
+    letter, _, was = _powershell(MOUNT_SCRIPT, iso).partition("|")
+    if len(letter) != 1 or not letter.isalpha():
+        raise AppError("The disc image mounted but got no drive letter.")
+    return Path(f"{letter}:\\"), was.strip().lower() != "true"
+
+
+def dismount_iso(iso):
+    _powershell("Dismount-DiskImage -ImagePath $env:JPGB_ISO | Out-Null", iso)
+
+
+def _child(folder, relative):
+    """Find a file below folder ignoring case. None if absent or outside it."""
+    current = Path(folder)
+    parts = PureWindowsPath(relative).parts
+    if not parts or any(p == ".." or ":" in p or p.startswith("\\") for p in parts):
+        return None
+    for part in parts:
+        if not current.is_dir():
+            return None
+        current = next((c for c in current.iterdir()
+                        if c.name.lower() == part.lower()), None)
+        if current is None:
+            return None
+    return current if current.is_file() else None
+
+
+def autorun_target(disc):
+    """The program named by autorun.inf, if it is an .exe on this disc."""
+    inf = _child(disc, "autorun.inf")
+    if not inf:
+        return None
+    raw = inf.read_bytes()
+    encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "cp932"
+    section = ""
+    for line in raw.decode(encoding, errors="replace").splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line.lower()
+        key, eq, value = line.partition("=")
+        if section == "[autorun]" and eq and key.strip().lower() in ("open", "shellexecute"):
+            match = re.match(r'\s*"([^"]+)"|\s*(.+?\.exe)(?=\s|$)', value, re.IGNORECASE)
+            if match:
+                name = (match.group(1) or match.group(2)).lstrip("\\/")
+                if name.lower().endswith(".exe"):
+                    return _child(disc, name)
+    return None
+
+
+def find_installer(disc):
+    return (_child(disc, "setup.exe") or _child(disc, "install.exe")
+            or autorun_target(disc))
+
+
+def snapshot_exes(box):
+    """Programs currently installed in the sandbox, ignoring Windows and temp files."""
+    found = set()
+    for top in ("drive", "user"):
+        for p in (Path(box) / top).rglob("*"):
+            parts = [x.lower() for x in p.relative_to(box).parts]
+            if (p.suffix.lower() == ".exe" and p.is_file()
+                    and "windows" not in parts and "temp" not in parts
+                    and not p.name.lower().startswith(("unins", "アンインストール"))):
+                found.add(p)
+    return found
 
 
 # ---------- executables ----------
@@ -222,7 +351,8 @@ def install_locale_emulator(root):
 def box_commands(sandboxie, root):
     ini = str(Path(sandboxie) / "SbieIni.exe")
     settings = (("Enabled", "y"), ("ConfigLevel", "10"), ("AutoDelete", "n"),
-                ("FileRootPath", str(Path(root) / "Sandbox")))
+                ("FileRootPath", str(Path(root) / "Sandbox")),
+                ("ClosedFilePath", "InternetAccessDevices"))  # no network
     commands = [[ini, "set", BOX, key, value] for key, value in settings]
     commands.append([str(Path(sandboxie) / "Start.exe"), "/reload"])
     return commands
@@ -247,7 +377,16 @@ def launch_command(sandboxie, le_proc, target, use_locale):
     return command
 
 
+def ensure_sandbox(root):
+    """Re-apply the sandbox settings, so nothing starts with them missing."""
+    sandboxie = find_sandboxie()
+    if not sandboxie:
+        raise AppError("Sandboxie-Plus was not found. Run setup first.")
+    configure_box(sandboxie, root)
+
+
 def launch(root, target, use_locale):
+    ensure_sandbox(root)
     command = launch_command(find_sandboxie(), find_locale_emulator(root),
                              target, use_locale)
     parent = Path(target).parent

@@ -9,6 +9,11 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import core
 
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except ImportError:  # the window still works, just without drag and drop
+    DND_FILES = TkinterDnD = None
+
 TITLE = "JP Game Box"
 CONFIG = Path(os.environ.get("APPDATA", Path.home())) / "JPGameBox" / "config.json"
 
@@ -38,19 +43,47 @@ def choose_exe_from_list(parent, folder, exes):
     return result[0] if result else None
 
 
+def wait_for_installer(parent, can_swap):
+    """Stay open while the installer runs. Returns 'done', 'swap' or None."""
+    win = tk.Toplevel(parent)
+    win.title("Installing in the sandbox")
+    ttk.Label(win, padding=12, wraplength=420, text=(
+        "Finish the installer first, keeping the default folder. Don't start the "
+        "game from the installer. Then click 'Installer finished'.")).pack()
+    result = []
+
+    def pick(value):
+        result.append(value)
+        win.destroy()
+
+    buttons = [("Installer finished", "done"), ("Cancel", None)]
+    if can_swap:
+        buttons.insert(1, ("Insert another disc", "swap"))
+    for text, value in buttons:
+        ttk.Button(win, text=text, command=lambda v=value: pick(v)).pack(
+            side="left", expand=True, padx=6, pady=(0, 10))
+    win.transient(parent)
+    win.grab_set()
+    parent.wait_window(win)
+    return result[0] if result else None
+
+
 class App:
     def __init__(self, window):
         self.window = window
         self.root_dir = None
         self.games = []
         self.buttons = []
+        self.working = False  # a background job is running
+        self.depth = 0        # a button or drop is being handled
+        self.mounted = set()  # disc images this app mounted
         window.title(TITLE)
-        window.geometry("720x420")
+        window.geometry("780x420")
 
         bar = ttk.Frame(window, padding=8)
         bar.pack(fill="x")
         for row, items in enumerate((
-            (("1. Set up", self.setup), ("Add ZIP", self.add_zip),
+            (("1. Set up", self.setup), ("Add ISO", self.add_iso), ("Add ZIP", self.add_zip),
              ("Add folder", self.add_folder), ("Run installer", self.run_installer),
              ("Add installed game", self.add_installed)),
             (("Play", self.play), ("Japanese locale on/off", self.toggle_locale),
@@ -78,13 +111,50 @@ class App:
 
     def guard(self, action):
         def run():
+            self.depth += 1
             try:
                 action()
             except core.AppError as e:
                 messagebox.showerror(TITLE, str(e))
             except Exception as e:  # show it instead of failing silently
                 messagebox.showerror(TITLE, f"Unexpected error:\n{e!r}")
+            finally:
+                self.depth -= 1
         return run
+
+    def enable_drop(self):
+        self.window.drop_target_register(DND_FILES)
+        self.window.dnd_bind("<<Drop>>", self.on_drop)
+        self.status.set("Start with '1. Set up'. Then drag a game onto this window.")
+
+    def on_drop(self, event):
+        paths = self.window.tk.splitlist(event.data)
+        if self.working or self.depth or not paths:
+            self.window.bell()
+        else:  # return to Explorer first, then open any dialogs
+            self.window.after(50, self.guard(lambda: self.handle_drop(paths)))
+        return event.action
+
+    def handle_drop(self, paths):
+        self.need_library()
+        if len(paths) != 1:
+            raise core.AppError("Drop one item at a time.")
+        path = Path(paths[0])
+        kind = core.classify(path)
+        if kind == "iso":
+            self.install_iso(path)
+        elif kind == "zip":
+            self.install_zip(path)
+        elif kind == "folder":
+            self.install_folder(path)
+        elif kind == "exe":
+            if messagebox.askyesno(TITLE, f"Run {path.name} as an installer in the sandbox?"):
+                self.install(path, path.parent.name)
+        elif kind == "disc":
+            raise core.AppError("Only .iso disc images can be opened. This format "
+                                "is not supported.")
+        else:
+            raise core.AppError("Drop an .iso, .zip, installer .exe or game folder.")
 
     def background(self, message, work, done):
         """Run slow work off the window thread so the app stays responsive."""
@@ -103,6 +173,7 @@ class App:
             for b in self.buttons:
                 b.state(["!disabled"])
             ok, value = outcome[0]
+            self.working = False
             self.status.set("Ready." if ok else "That did not finish.")
 
             def finish():
@@ -113,6 +184,7 @@ class App:
 
         for b in self.buttons:
             b.state(["disabled"])
+        self.working = True
         self.status.set(message)
         thread = threading.Thread(target=worker, daemon=True)
         thread.start()
@@ -145,12 +217,12 @@ class App:
             raise core.AppError("Select a game in the list first.")
         return int(self.tree.selection()[0])
 
-    def add_game(self, exe_on_disk, launch_path, folder, default_name):
+    def add_game(self, exe_on_disk, launch_path, folder, default_name, disc=None):
         bits = core.exe_bits(exe_on_disk)
         name = simpledialog.askstring(TITLE, "Name for this game:",
                                       initialvalue=default_name) or default_name
         self.games.append({"name": name, "path": str(launch_path),
-                           "locale": bits != 64, "folder": folder})
+                           "locale": bits != 64, "folder": folder, "disc": disc})
         core.save_games(self.root_dir, self.games)
         self.refresh()
         if bits == 64:
@@ -209,36 +281,122 @@ class App:
         self.background("Setting up. This can take a few minutes...", work,
                         lambda _v: messagebox.showinfo(TITLE, "Setup finished."))
 
+    def add_iso(self):
+        self.need_library()
+        iso = filedialog.askopenfilename(filetypes=[("Disc image", "*.iso")])
+        if iso:
+            self.install_iso(Path(iso))
+
     def add_zip(self):
-        root = self.need_library()
+        self.need_library()
         archive = filedialog.askopenfilename(filetypes=[("ZIP archive", "*.zip")])
-        if not archive:
-            return
+        if archive:
+            self.install_zip(Path(archive))
+
+    def add_folder(self):
+        self.need_library()
+        source = filedialog.askdirectory(title="Game folder (it will be copied)")
+        if source:
+            self.install_folder(Path(source))
+
+    def run_installer(self):
+        self.need_library()
+        exe = filedialog.askopenfilename(title="Choose the installer",
+                                         filetypes=[("Installer", "*.exe")])
+        if exe:
+            self.install(Path(exe), Path(exe).parent.name)
+
+    def install_zip(self, archive):
+        root = self.need_library()
         password = simpledialog.askstring(
-            TITLE, "ZIP password (leave empty if none):") or ""
-        dest = core.unique_dir(root / "Games", Path(archive).stem)
+            TITLE, "ZIP password (leave empty if none):")
+        if password is None:
+            return
+        dest = core.unique_dir(root / "Games", archive.stem)
         self.background("Extracting...",
                         lambda: core.extract_zip(archive, dest, password),
                         self.register_folder)
 
-    def add_folder(self):
+    def install_folder(self, source):
         root = self.need_library()
-        source = filedialog.askdirectory(title="Game folder (it will be copied)")
-        if source:
-            self.background("Copying...",
-                            lambda: core.copy_folder(source, root / "Games"),
-                            self.register_folder)
+        self.background("Copying...",
+                        lambda: core.copy_folder(source, root / "Games"),
+                        self.register_folder)
 
-    def run_installer(self):
+    def mount(self, iso):
+        drive, ours = core.mount_iso(iso)
+        if ours:
+            self.mounted.add(str(iso))
+        return drive
+
+    def eject(self, iso):
+        if str(iso) in self.mounted:
+            core.dismount_iso(iso)
+            self.mounted.discard(str(iso))
+
+    def install_iso(self, source):
         root = self.need_library()
-        exe = filedialog.askopenfilename(title="Choose the installer",
-                                         filetypes=[("Installer", "*.exe")])
-        if not exe:
+
+        def work():
+            iso = core.store_disc(source, root)
+            return iso, self.mount(iso)
+
+        def mounted(value):
+            iso, drive = value
+            installer = core.find_installer(drive)
+            if not installer:
+                exes = core.find_exes(drive)
+                if exes and messagebox.askyesno(
+                        TITLE, "No obvious installer on this disc. Choose a program "
+                        "to run as the installer?"):
+                    installer = choose_exe_from_list(self.window, drive, exes)
+                elif messagebox.askyesno(TITLE, "Copy the disc's files into the "
+                                         "library as a ready-to-play game?"):
+                    self.background(
+                        "Copying the disc...",
+                        lambda: core.copy_folder(drive, root / "Games", source.stem),
+                        self.register_folder)
+                    return
+            if installer and messagebox.askyesno(
+                    TITLE, f"Run {installer.name} from this disc in the sandbox?"):
+                self.install(installer, source.stem, iso)
+
+        self.background("Copying and opening the disc image...", work, mounted)
+
+    def install(self, installer, name, iso=None):
+        """Run an installer in the sandbox, then find what it installed."""
+        root = self.need_library()
+        box = root / "Sandbox"
+        before = core.snapshot_exes(box)
+        core.launch(root, installer, core.exe_bits(installer) != 64)
+        current = iso
+        while True:
+            choice = wait_for_installer(self.window, iso is not None)
+            if choice != "swap":
+                break
+            picked = filedialog.askopenfilename(title="Choose the next disc",
+                                                filetypes=[("Disc image", "*.iso")])
+            if picked:
+                self.status.set("Changing disc...")
+                self.window.update_idletasks()
+                following = core.store_disc(picked, root)
+                self.eject(current)
+                self.mount(following)
+                current = following
+        if choice != "done":
+            self.status.set("Not added. The installer may still be open.")
             return
-        exe = Path(exe)
-        core.launch(root, exe, core.exe_bits(exe) != 64)
-        messagebox.showinfo(TITLE, "The installer is starting inside the sandbox.\n\n"
-                            "When it has finished, click 'Add installed game'.")
+        if current:  # a failed eject must not stop the game being added
+            self.guard(lambda: self.eject(current))()
+        exes = sorted(core.snapshot_exes(box) - before)
+        if not exes:
+            messagebox.showwarning(TITLE, "No newly installed program was found. Use "
+                                   "'Add installed game' if you know where it went.")
+            return
+        exe = choose_exe_from_list(self.window, box, exes)
+        if exe:
+            self.add_game(exe, core.box_to_virtual(exe, box), None, name,
+                          str(iso) if iso else None)
 
     def add_installed(self):
         root = self.need_library()
@@ -255,8 +413,24 @@ class App:
     def play(self):
         root = self.need_library()
         game = self.games[self.selected()]
-        core.launch(root, game["path"], game["locale"])
-        self.status.set(f"Starting {game['name']}...")
+
+        def start(_value=None):
+            core.launch(root, game["path"], game["locale"])
+            self.status.set(f"Starting {game['name']}...")
+
+        disc = game.get("disc")
+        if disc and Path(disc).is_file():
+            self.background("Inserting the disc...", lambda: self.mount(disc), start)
+        else:
+            start()
+
+    def close(self):
+        if self.mounted and messagebox.askyesno(
+                TITLE, "Eject the discs this app mounted? Choose No if a game is "
+                "still running."):
+            for iso in list(self.mounted):
+                self.guard(lambda i=iso: self.eject(i))()
+        self.window.destroy()
 
     def toggle_locale(self):
         i = self.selected()
@@ -300,8 +474,20 @@ class App:
 def main():
     smoke = "--smoke-test" in sys.argv
     try:
-        window = tk.Tk()
+        window, drop = None, False
+        if TkinterDnD:
+            try:
+                window, drop = TkinterDnD.Tk(), True
+            except RuntimeError:
+                if smoke:
+                    raise
+        elif smoke:
+            return 1  # a build without drag and drop is a failed build
+        window = window or tk.Tk()
         app = App(window)
+        if drop:
+            app.enable_drop()
+        window.protocol("WM_DELETE_WINDOW", app.close)
         if smoke:  # used by the build to prove the exe can start
             window.update()
             window.destroy()
