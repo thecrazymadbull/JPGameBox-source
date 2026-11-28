@@ -1,0 +1,51 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: JPGameBox-source
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build exe
+        run: |
+          python -m pip install pyinstaller==6.11.1
+          python -m PyInstaller --onefile --windowed --name JPGameBox app.py
+
+      - name: Check that the exe starts
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/JPGameBox.exe -ArgumentList "--smoke-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed with code $($p.ExitCode)" }
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: JPGameBox
+          path: JPGameBox-source/dist/JPGameBox.exe
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME dist/JPGameBox.exe --generate-notes
