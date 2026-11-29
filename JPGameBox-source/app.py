@@ -43,25 +43,34 @@ def choose_exe_from_list(parent, folder, exes):
     return result[0] if result else None
 
 
-def wait_for_installer(parent, can_swap):
-    """Stay open while the installer runs. Returns 'done', 'swap' or None."""
+def ask_library_folder(parent, current):
+    """Type or browse for the library folder. Returns None if cancelled."""
     win = tk.Toplevel(parent)
-    win.title("Installing in the sandbox")
-    ttk.Label(win, padding=12, wraplength=420, text=(
-        "Finish the installer first, keeping the default folder. Don't start the "
-        "game from the installer. Then click 'Installer finished'.")).pack()
+    win.title("Library folder")
+    ttk.Label(win, padding=(10, 10, 10, 4),
+              text="Where should your games be kept?\nLocale Emulator is downloaded "
+                   "into it from GitHub when first needed.").pack(anchor="w")
+    row = ttk.Frame(win, padding=(10, 0))
+    row.pack(fill="x")
+    value = tk.StringVar(value=current)
+    ttk.Entry(row, textvariable=value, width=48).pack(side="left", fill="x", expand=True)
+
+    def browse():
+        picked = filedialog.askdirectory(parent=win, title="Library folder")
+        if picked:
+            value.set(os.path.normpath(picked))
+
+    ttk.Button(row, text="Browse...", command=browse).pack(side="left", padx=(6, 0))
     result = []
 
-    def pick(value):
-        result.append(value)
+    def ok():
+        result.append(value.get().strip().strip('"'))
         win.destroy()
 
-    buttons = [("Installer finished", "done"), ("Cancel", None)]
-    if can_swap:
-        buttons.insert(1, ("Insert another disc", "swap"))
-    for text, value in buttons:
-        ttk.Button(win, text=text, command=lambda v=value: pick(v)).pack(
-            side="left", expand=True, padx=6, pady=(0, 10))
+    buttons = ttk.Frame(win, padding=10)
+    buttons.pack(anchor="e")
+    ttk.Button(buttons, text="Next", command=ok).pack(side="left", padx=4)
+    ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="left")
     win.transient(parent)
     win.grab_set()
     parent.wait_window(win)
@@ -78,17 +87,16 @@ class App:
         self.depth = 0        # a button or drop is being handled
         self.mounted = set()  # disc images this app mounted
         window.title(TITLE)
-        window.geometry("780x420")
+        window.geometry("760x420")
 
         bar = ttk.Frame(window, padding=8)
         bar.pack(fill="x")
         for row, items in enumerate((
-            (("1. Set up", self.setup), ("Add ISO", self.add_iso), ("Add ZIP", self.add_zip),
-             ("Add folder", self.add_folder), ("Run installer", self.run_installer),
-             ("Add installed game", self.add_installed)),
-            (("Play", self.play), ("Japanese locale on/off", self.toggle_locale),
-             ("Remove", self.remove), ("Back up saves", self.backup),
-             ("Open library", self.open_library)),
+            (("Add ISO / ZIP", self.add_file), ("Add folder", self.add_folder),
+             ("Play", self.play), ("Uninstall", self.uninstall)),
+            (("Choose program", self.choose_program),
+             ("Japanese locale on/off", self.toggle_locale),
+             ("Open game folder", self.open_folder), ("Library...", self.change_library)),
         )):
             for col, (text, action) in enumerate(items):
                 b = ttk.Button(bar, text=text, command=self.guard(action))
@@ -96,15 +104,15 @@ class App:
                 bar.columnconfigure(col, weight=1)
                 self.buttons.append(b)
 
-        self.tree = ttk.Treeview(window, columns=("locale", "path"))
+        self.tree = ttk.Treeview(window, columns=("locale", "program"))
         self.tree.heading("#0", text="Game")
         self.tree.heading("locale", text="Japanese locale")
-        self.tree.heading("path", text="Starts")
+        self.tree.heading("program", text="Starts")
         self.tree.column("locale", width=110, stretch=False)
         self.tree.pack(fill="both", expand=True, padx=8)
         self.tree.bind("<Double-Button-1>", lambda _e: self.guard(self.play)())
 
-        self.status = tk.StringVar(value="Start with '1. Set up'.")
+        self.status = tk.StringVar(value="Add a game to begin.")
         ttk.Label(window, textvariable=self.status, padding=8).pack(fill="x")
 
     # ---------- plumbing ----------
@@ -122,41 +130,7 @@ class App:
                 self.depth -= 1
         return run
 
-    def enable_drop(self):
-        self.window.drop_target_register(DND_FILES)
-        self.window.dnd_bind("<<Drop>>", self.on_drop)
-        self.status.set("Start with '1. Set up'. Then drag a game onto this window.")
-
-    def on_drop(self, event):
-        paths = self.window.tk.splitlist(event.data)
-        if self.working or self.depth or not paths:
-            self.window.bell()
-        else:  # return to Explorer first, then open any dialogs
-            self.window.after(50, self.guard(lambda: self.handle_drop(paths)))
-        return event.action
-
-    def handle_drop(self, paths):
-        self.need_library()
-        if len(paths) != 1:
-            raise core.AppError("Drop one item at a time.")
-        path = Path(paths[0])
-        kind = core.classify(path)
-        if kind == "iso":
-            self.install_iso(path)
-        elif kind == "zip":
-            self.install_zip(path)
-        elif kind == "folder":
-            self.install_folder(path)
-        elif kind == "exe":
-            if messagebox.askyesno(TITLE, f"Run {path.name} as an installer in the sandbox?"):
-                self.install(path, path.parent.name)
-        elif kind == "disc":
-            raise core.AppError("Only .iso disc images can be opened. This format "
-                                "is not supported.")
-        else:
-            raise core.AppError("Drop an .iso, .zip, installer .exe or game folder.")
-
-    def background(self, message, work, done):
+    def background(self, message, work, done, failed=None):
         """Run slow work off the window thread so the app stays responsive."""
         outcome = []
 
@@ -170,305 +144,230 @@ class App:
             if not outcome:
                 self.window.after(100, poll)
                 return
+            self.working = False
             for b in self.buttons:
                 b.state(["!disabled"])
             ok, value = outcome[0]
-            self.working = False
             self.status.set("Ready." if ok else "That did not finish.")
 
             def finish():
-                if not ok:
+                if ok:
+                    done(value)
+                elif failed and failed(value):
+                    return
+                else:
                     raise value
-                done(value)
             self.guard(finish)()
 
         for b in self.buttons:
             b.state(["disabled"])
         self.working = True
         self.status.set(message)
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
+        threading.Thread(target=worker, daemon=True).start()
         self.window.after(100, poll)
 
-    def load_library(self):
+    def enable_drop(self):
+        self.window.drop_target_register(DND_FILES)
+        self.window.dnd_bind("<<Drop>>", self.on_drop)
+        self.status.set("Drag an ISO, ZIP or game folder onto this window.")
+
+    def on_drop(self, event):
+        paths = self.window.tk.splitlist(event.data)
+        if self.working or self.depth or not paths:
+            self.window.bell()
+        else:  # return to Explorer first, then open any dialogs
+            self.window.after(50, self.guard(lambda: self.handle_drop(paths)))
+        return event.action
+
+    def handle_drop(self, paths):
+        if len(paths) != 1:
+            raise core.AppError("Drop one item at a time.")
+        self.add(Path(paths[0]))
+
+    # ---------- library ----------
+
+    def open_library(self, path):
+        self.root_dir = core.create_library(path)
+        self.refresh()
+        self.status.set(f"Library: {self.root_dir}")
+
+    def start_up(self):
         try:
             saved = json.loads(CONFIG.read_text(encoding="utf-8"))["library"]
         except (OSError, ValueError, KeyError):
+            saved = None
+        if saved and Path(saved).is_dir():
+            self.open_library(saved)
+        else:
+            self.change_library()
+
+    def change_library(self):
+        chosen = ask_library_folder(self.window, str(self.root_dir or "C:\\JPGames"))
+        if not chosen:
             return
-        if Path(saved).is_dir():
-            self.root_dir = core.create_library(saved)
-            self.games = core.load_games(saved)
-            self.refresh()
-            self.status.set(f"Library: {saved}")
+        path = core.check_library_path(chosen)
+        other = path.is_dir() and any(
+            p.name not in ("Games", "Tools") for p in path.iterdir())
+        if other and not messagebox.askyesno(
+                TITLE, f"{path} already has other files in it. Use it anyway?"):
+            return
+        self.open_library(path)
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(json.dumps({"library": str(path)}), encoding="utf-8")
 
     def need_library(self):
         if not self.root_dir:
-            raise core.AppError("Run '1. Set up' first.")
+            self.change_library()
+        if not self.root_dir:
+            raise core.AppError("Choose a library folder first.")
         return self.root_dir
 
     def refresh(self):
+        self.games = core.list_games(self.root_dir)
         self.tree.delete(*self.tree.get_children())
         for i, game in enumerate(self.games):
             self.tree.insert("", "end", iid=str(i), text=game["name"],
-                             values=("On" if game["locale"] else "Off", game["path"]))
+                             values=("On" if game["locale"] else "Off",
+                                     game["exe"] or "(choose program)"))
 
     def selected(self):
+        self.need_library()
         if not self.tree.selection():
             raise core.AppError("Select a game in the list first.")
-        return int(self.tree.selection()[0])
+        return self.games[int(self.tree.selection()[0])]
 
-    def add_game(self, exe_on_disk, launch_path, folder, default_name, disc=None):
-        bits = core.exe_bits(exe_on_disk)
-        name = simpledialog.askstring(TITLE, "Name for this game:",
-                                      initialvalue=default_name) or default_name
-        self.games.append({"name": name, "path": str(launch_path),
-                           "locale": bits != 64, "folder": folder, "disc": disc})
-        core.save_games(self.root_dir, self.games)
-        self.refresh()
-        if bits == 64:
-            messagebox.showinfo(TITLE, "This is a 64-bit game. Locale Emulator only "
-                                "handles 32-bit games, so it will run in the sandbox "
-                                "with Japanese locale OFF.")
+    # ---------- adding ----------
 
-    def register_folder(self, folder):
-        exes = core.find_exes(folder)
-        if not exes:
-            messagebox.showwarning(TITLE, f"No .exe found. The files are in:\n{folder}")
-            return
-        exe = choose_exe_from_list(self.window, folder, exes)
-        if exe:
-            self.add_game(exe, exe, str(folder), folder.name)
-        else:
-            messagebox.showinfo(TITLE, f"Not added. The files are still in:\n{folder}")
-
-    # ---------- buttons ----------
-
-    def setup(self):
-        if not self.root_dir:
-            chosen = simpledialog.askstring(
-                TITLE, "Folder for your game library:", initialvalue="C:\\JPGames")
-            if not chosen:
-                return
-            path = core.check_library_path(chosen)
-        else:
-            path = self.root_dir
-        if not messagebox.askokcancel(
-                TITLE,
-                "Setup will:\n"
-                f"- create folders in {path}\n"
-                "- install Sandboxie-Plus with winget if missing, accepting its "
-                "license and source agreements (Windows will ask for permission)\n"
-                "- download Locale Emulator 2.5.0.1 from its GitHub releases "
-                "(archived project, no published checksum)\n"
-                f"- create a sandbox named {core.BOX}\n\nContinue?"):
-            return
-
-        self.root_dir = core.create_library(path)
-        self.games = core.load_games(path)
-        CONFIG.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG.write_text(json.dumps({"library": str(path)}), encoding="utf-8")
-        self.refresh()
-
-        def work():
-            if not core.find_sandboxie():
-                core.install_sandboxie()
-            digest = None
-            if not core.find_locale_emulator(path):
-                digest = core.install_locale_emulator(path)
-                (Path(path) / "Tools" / "LocaleEmulator.sha256.txt").write_text(digest)
-            core.configure_box(core.find_sandboxie(), path)
-
-        self.background("Setting up. This can take a few minutes...", work,
-                        lambda _v: messagebox.showinfo(TITLE, "Setup finished."))
-
-    def add_iso(self):
-        self.need_library()
-        iso = filedialog.askopenfilename(filetypes=[("Disc image", "*.iso")])
-        if iso:
-            self.install_iso(Path(iso))
-
-    def add_zip(self):
-        self.need_library()
-        archive = filedialog.askopenfilename(filetypes=[("ZIP archive", "*.zip")])
-        if archive:
-            self.install_zip(Path(archive))
+    def add_file(self):
+        picked = filedialog.askopenfilename(
+            filetypes=[("Disc image or ZIP", "*.iso *.zip")])
+        if picked:
+            self.add(Path(picked))
 
     def add_folder(self):
-        self.need_library()
-        source = filedialog.askdirectory(title="Game folder (it will be copied)")
-        if source:
-            self.install_folder(Path(source))
+        picked = filedialog.askdirectory(title="Game folder (it will be copied)")
+        if picked:
+            self.add(Path(picked))
 
-    def run_installer(self):
-        self.need_library()
-        exe = filedialog.askopenfilename(title="Choose the installer",
-                                         filetypes=[("Installer", "*.exe")])
-        if exe:
-            self.install(Path(exe), Path(exe).parent.name)
-
-    def install_zip(self, archive):
+    def add(self, source):
         root = self.need_library()
-        password = simpledialog.askstring(
-            TITLE, "ZIP password (leave empty if none):")
-        if password is None:
+        kind = core.classify(source)
+        if kind == "disc":
+            raise core.AppError("Only .iso disc images can be opened.")
+        if kind is None:
+            raise core.AppError("Use an .iso, .zip or a game folder.")
+        name = simpledialog.askstring(
+            TITLE, "Name for this game:",
+            initialvalue=source.name if kind == "folder" else source.stem)
+        if not name:
             return
-        dest = core.unique_dir(root / "Games", archive.stem)
-        self.background("Extracting...",
-                        lambda: core.extract_zip(archive, dest, password),
-                        self.register_folder)
+        keep = False
+        if kind == "iso":
+            size = source.stat().st_size / 1024 ** 3
+            keep = messagebox.askyesno(
+                TITLE, f"Keep a copy of the disc with the game ({size:.1f} GB)?\n\n"
+                "Choose Yes if unsure: some games need their disc to start.")
+        self.install(root, source, name, keep, "")
 
-    def install_folder(self, source):
-        root = self.need_library()
-        self.background("Copying...",
-                        lambda: core.copy_folder(source, root / "Games"),
-                        self.register_folder)
-
-    def mount(self, iso):
-        drive, ours = core.mount_iso(iso)
-        if ours:
-            self.mounted.add(str(iso))
-        return drive
-
-    def eject(self, iso):
-        if str(iso) in self.mounted:
-            core.dismount_iso(iso)
-            self.mounted.discard(str(iso))
-
-    def install_iso(self, source):
-        root = self.need_library()
-
+    def install(self, root, source, name, keep, password):
         def work():
-            iso = core.store_disc(source, root)
-            return iso, self.mount(iso)
+            game = core.install_game(root, source, name, password, keep)
+            try:
+                core.ensure_locale_emulator(root)
+            except core.AppError as e:
+                return game, str(e)
+            return game, None
 
-        def mounted(value):
-            iso, drive = value
-            installer = core.find_installer(drive)
-            if not installer:
-                exes = core.find_exes(drive)
-                if exes and messagebox.askyesno(
-                        TITLE, "No obvious installer on this disc. Choose a program "
-                        "to run as the installer?"):
-                    installer = choose_exe_from_list(self.window, drive, exes)
-                elif messagebox.askyesno(TITLE, "Copy the disc's files into the "
-                                         "library as a ready-to-play game?"):
-                    self.background(
-                        "Copying the disc...",
-                        lambda: core.copy_folder(drive, root / "Games", source.stem),
-                        self.register_folder)
-                    return
-            if installer and messagebox.askyesno(
-                    TITLE, f"Run {installer.name} from this disc in the sandbox?"):
-                self.install(installer, source.stem, iso)
+        def done(value):
+            game, warning = value
+            self.refresh()
+            if warning:
+                messagebox.showwarning(TITLE, f"The game was added, but: {warning}")
+            self.pick_program(game)
 
-        self.background("Copying and opening the disc image...", work, mounted)
+        def failed(error):
+            if not isinstance(error, core.PasswordNeeded):
+                return False
+            again = simpledialog.askstring(TITLE, "ZIP password:", show="*")
+            if again:
+                self.install(root, source, name, keep, again)
+            return True
 
-    def install(self, installer, name, iso=None):
-        """Run an installer in the sandbox, then find what it installed."""
-        root = self.need_library()
-        box = root / "Sandbox"
-        before = core.snapshot_exes(box)
-        core.launch(root, installer, core.exe_bits(installer) != 64)
-        current = iso
-        while True:
-            choice = wait_for_installer(self.window, iso is not None)
-            if choice != "swap":
-                break
-            picked = filedialog.askopenfilename(title="Choose the next disc",
-                                                filetypes=[("Disc image", "*.iso")])
-            if picked:
-                self.status.set("Changing disc...")
-                self.window.update_idletasks()
-                following = core.store_disc(picked, root)
-                self.eject(current)
-                self.mount(following)
-                current = following
-        if choice != "done":
-            self.status.set("Not added. The installer may still be open.")
-            return
-        if current:  # a failed eject must not stop the game being added
-            self.guard(lambda: self.eject(current))()
-        exes = sorted(core.snapshot_exes(box) - before)
+        self.background("Installing. Large discs take a while...", work, done, failed)
+
+    def pick_program(self, game):
+        exes = core.find_exes(game["folder"])
         if not exes:
-            messagebox.showwarning(TITLE, "No newly installed program was found. Use "
-                                   "'Add installed game' if you know where it went.")
-            return
-        exe = choose_exe_from_list(self.window, box, exes)
+            raise core.AppError("No program was found in this game's folder.")
+        exe = exes[0] if len(exes) == 1 else choose_exe_from_list(
+            self.window, game["folder"], exes)
         if exe:
-            self.add_game(exe, core.box_to_virtual(exe, box), None, name,
-                          str(iso) if iso else None)
+            core.set_program(game, exe)
+            self.refresh()
+            self.status.set(f"{game['name']} is ready. Double-click it to play.")
 
-    def add_installed(self):
-        root = self.need_library()
-        box = root / "Sandbox"
-        exe = filedialog.askopenfilename(
-            title="Choose the installed game (look under drive or user)",
-            initialdir=box, filetypes=[("Program", "*.exe")])
-        if not exe:
-            return
-        if box.resolve() not in Path(exe).resolve().parents:
-            raise core.AppError(f"Choose a file inside {box}.")
-        self.add_game(exe, core.box_to_virtual(exe, box), None, Path(exe).parent.name)
+    def choose_program(self):
+        self.pick_program(self.selected())
+
+    # ---------- using ----------
 
     def play(self):
-        root = self.need_library()
-        game = self.games[self.selected()]
+        game = self.selected()
+        root = self.root_dir
 
-        def start(_value=None):
-            core.launch(root, game["path"], game["locale"])
+        def work():
+            if game["locale"]:
+                core.ensure_locale_emulator(root)
+            if game["disc"]:
+                image = game["folder"] / game["disc"]
+                if image.is_file() and core.mount_iso(image)[1]:
+                    self.mounted.add(image)
+
+        def start(_value):
+            core.play(root, game)
             self.status.set(f"Starting {game['name']}...")
 
-        disc = game.get("disc")
-        if disc and Path(disc).is_file():
-            self.background("Inserting the disc...", lambda: self.mount(disc), start)
-        else:
-            start()
+        self.background("Getting ready...", work, start)
+
+    def toggle_locale(self):
+        game = self.selected()
+        game["locale"] = not game["locale"]
+        core.write_game(game)
+        self.refresh()
+
+    def open_folder(self):
+        os.startfile(self.selected()["folder"])
+
+    def eject(self, image):
+        if image in self.mounted:
+            core.dismount_iso(image)
+            self.mounted.discard(image)
+
+    def uninstall(self):
+        game = self.selected()
+        if not messagebox.askyesno(
+                TITLE, f"Delete '{game['name']}' and everything in this folder?\n\n"
+                f"{game['folder']}\n\nSaves kept inside it are deleted too. Saves the "
+                "game wrote elsewhere (Documents, AppData) are not touched.",
+                default="no", icon="warning"):
+            return
+        if game["disc"]:
+            self.eject(game["folder"] / game["disc"])
+        try:
+            core.uninstall(self.root_dir, game["folder"])
+        finally:
+            self.refresh()
 
     def close(self):
+        if self.working and not messagebox.askyesno(
+                TITLE, "Something is still being installed. Quit anyway?"):
+            return
         if self.mounted and messagebox.askyesno(
                 TITLE, "Eject the discs this app mounted? Choose No if a game is "
                 "still running."):
-            for iso in list(self.mounted):
-                self.guard(lambda i=iso: self.eject(i))()
+            for image in list(self.mounted):
+                self.guard(lambda i=image: self.eject(i))()
         self.window.destroy()
-
-    def toggle_locale(self):
-        i = self.selected()
-        self.games[i]["locale"] = not self.games[i]["locale"]
-        core.save_games(self.root_dir, self.games)
-        self.refresh()
-
-    def remove(self):
-        i = self.selected()
-        game = self.games[i]
-        if not messagebox.askyesno(TITLE, f"Remove '{game['name']}' from the list?"):
-            return
-        # Only ever delete a folder that sits directly inside the library's Games.
-        folder = Path(game["folder"]) if game.get("folder") else None
-        del self.games[i]
-        core.save_games(self.root_dir, self.games)
-        self.refresh()
-        if (folder and folder.is_dir()
-                and folder.resolve().parent == (self.root_dir / "Games").resolve()
-                and not any(g.get("folder") == str(folder) for g in self.games)):
-            messagebox.showinfo(TITLE, "The game files were kept. Delete them "
-                                f"yourself if you no longer want them:\n{folder}")
-
-    def backup(self):
-        root = self.need_library()
-        if not messagebox.askokcancel(TITLE, "All programs in the game sandbox will "
-                                      "be closed. Save your game first. Continue?"):
-            return
-
-        def work():
-            core.stop_all()
-            return core.backup_saves(root)
-
-        self.background("Backing up...", work,
-                        lambda out: messagebox.showinfo(TITLE, f"Saved to:\n{out}"))
-
-    def open_library(self):
-        os.startfile(self.need_library())
 
 
 def main():
@@ -492,7 +391,7 @@ def main():
             window.update()
             window.destroy()
             return 0
-        app.guard(app.load_library)()
+        app.guard(app.start_up)()
         window.mainloop()
         return 0
     except Exception:
