@@ -1,49 +1,34 @@
 # JP Game Box
 
-Runs older Japanese Windows games inside a Sandboxie-Plus sandbox, with Locale
-Emulator providing the Japanese locale. For Windows 10/11.
-
-## Get the exe from GitHub Actions
-
-1. Create a new repository on github.com.
-2. Unzip this project and upload **its contents** to the repository, including the
-   `.github` folder. The file must end up at `.github/workflows/build.yml`, and
-   the branch must be `main` or `master`.
-3. Open the **Actions** tab and wait for "Build Windows exe" to show a green check.
-   If it didn't start, select it and click **Run workflow**.
-4. Open the finished run and download the **JPGameBox** artifact (a ZIP holding
-   `JPGameBox.exe`).
-
-Optional: push a tag such as `v1.0` to publish the exe on the Releases page.
+Installs older Japanese Windows games into one folder each, plays them with Locale
+Emulator, and removes them by deleting that folder. For Windows 10/11.
 
 ## Use it
 
-1. **1. Set up**: creates the library, installs Sandboxie-Plus if needed,
-   downloads Locale Emulator and creates the `JPGameBox` sandbox. Restart if asked.
-2. Add a game:
-   - **Add ZIP**: extracts with Shift-JIS file names.
-   - **Add folder**: copies an already extracted game (also for RAR/7z/disc files
-     you unpacked yourself).
-   - **Run installer**, then **Add installed game** once it finishes.
-3. Double-click a game to play.
-4. **Back up saves** now and then.
+1. Pick a library folder on first start (English characters only).
+2. Drag an `.iso`, `.zip` or game folder onto the window.
+3. Pick the file that starts the game, if asked.
+4. Double-click to play. **Uninstall** deletes the game's folder.
+
+Each game lives in `Games\<name>`: its files, optional disc copy and settings.
+
+Disc games with an `.msi` installer are unpacked with Windows' administrative
+install (`msiexec /a`), which copies the files without registering the program.
+ZIPs and folders with a ready-to-run game are copied.
 
 ## Limits
 
-- 64-bit games run sandboxed but **without** Japanese locale (Locale Emulator is
-  32-bit only; Locale Remulator is not automated).
-- Only `.exe` installers are supported, not `.msi` or disc images.
-- AES-encrypted ZIPs, RAR and 7z must be extracted with another tool.
-- Some games and old disc protection will not run in a sandbox or on modern
-  Windows at all.
-- The sandbox keeps changes contained. With these settings it does **not** stop a
-  program from reading your files or using the network. Only run games you trust.
-- Saves live in the library's `Sandbox` folder. Don't delete the sandbox contents
-  without a backup.
-- Removing a game from the list keeps its files.
-- The exe is unsigned, so SmartScreen may warn and Smart App Control may block it.
+- Games are **not sandboxed**. They have the same access as any program you run.
+  Only run games you trust, and scan downloads first.
+- Other kinds of installers are refused.
+- A game that needs registry entries from its normal installer may not run.
+- Saves a game writes outside its folder (Documents, AppData, registry) are not
+  removed by Uninstall.
+- Only `.iso` disc images. Multi-disc and copy-protected games may not work.
+- Japanese locale is for 32-bit games only.
+- The exe is unsigned, so SmartScreen may warn.
 
-## Restoring a backup
+## Building
 
-Close all games, then extract the backup ZIP from `SaveBackups` into the
-library's `Sandbox` folder, overwriting files.
+GitHub Actions builds `JPGameBox.exe` on each push to `main`. Download it from the
+run's **Artifacts**.

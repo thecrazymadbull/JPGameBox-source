@@ -1,101 +1,128 @@
+import stat
 import struct
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import core  # noqa: E402
 
 
+def make_exe(path, machine=0x014C):
+    data = bytearray(128)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, 64)
+    data[64:68] = b"PE\0\0"
+    struct.pack_into("<H", data, 68, machine)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
 class CoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.dir = Path(self.tmp.name)
+        self.dir = Path(self.tmp.name).resolve()
+        self.root = core.create_library(self.dir / "lib")
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def make_sjis_zip(self, name):
-        """Build a ZIP whose file name is raw Shift-JIS without the UTF-8 flag."""
-        raw = name.encode("cp932")
+    def make(self, *names):
+        folder = self.dir / "source"
+        for name in names:
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(b"x")
+        return folder
+
+    def leftovers(self):
+        return list((self.root / "Games").iterdir())
+
+    def test_shift_jis_zip_names(self):
+        # "表" ends in the byte 0x5C (a backslash), a classic source of breakage.
+        raw = "ゲーム/表示.txt".encode("cp932")
         placeholder = b"x" * len(raw)
         path = self.dir / "a.zip"
         with zipfile.ZipFile(path, "w") as zf:
             zf.writestr(placeholder.decode(), "data")
         path.write_bytes(path.read_bytes().replace(placeholder, raw))
-        return path
-
-    def test_shift_jis_names(self):
-        # "表" ends in the byte 0x5C (a backslash), a classic source of breakage.
-        out = core.extract_zip(self.make_sjis_zip("ゲーム/表示.txt"), self.dir / "out")
+        out = core.extract_zip(path, self.dir / "out")
         self.assertEqual((out / "ゲーム" / "表示.txt").read_text(), "data")
 
-    def test_zip_traversal_rejected_and_cleaned_up(self):
+    def test_unsafe_zip_leaves_nothing(self):
         path = self.dir / "bad.zip"
         with zipfile.ZipFile(path, "w") as zf:
             zf.writestr("../evil.txt", "x")
         with self.assertRaises(core.AppError):
-            core.extract_zip(path, self.dir / "out")
-        self.assertEqual([p.name for p in self.dir.iterdir()], ["bad.zip"])
+            core.install_game(self.root, path, "Bad")
+        self.assertEqual(self.leftovers(), [])
+        self.assertFalse((self.dir / "evil.txt").exists())
 
-    def test_bad_zip(self):
-        path = self.dir / "junk.zip"
-        path.write_bytes(b"not a zip")
-        with self.assertRaises(core.AppError):
-            core.extract_zip(path, self.dir / "out")
+    def test_inspect(self):
+        disc = self.make("setup.exe", "instmsiw.exe", "ゲーム.msi", "Data1.cab")
+        self.assertEqual(core.inspect(disc, True)[1].name, "ゲーム.msi")
+        for case, names, from_disc, kind in (
+                ("a", ["setup.exe", "data1.hdr"], True, "installer"),
+                ("b", ["game.exe", "setup.exe"], False, "ready"),
+                ("c", ["Title/game.exe", "Title/redist.msi"], False, "ready")):
+            folder = self.dir / case
+            for name in names:
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                (folder / name).touch()
+            self.assertEqual(core.inspect(folder, from_disc)[0], kind, case)
 
-    def test_exe_bits(self):
-        for machine, bits in ((0x014C, 32), (0x8664, 64)):
-            data = bytearray(128)
-            data[:2] = b"MZ"
-            struct.pack_into("<I", data, 0x3C, 64)
-            data[64:68] = b"PE\0\0"
-            struct.pack_into("<H", data, 68, machine)
-            f = self.dir / "g.exe"
-            f.write_bytes(data)
-            self.assertEqual(core.exe_bits(f), bits)
-        f.write_bytes(b"MZ")
-        self.assertIsNone(core.exe_bits(f))
+    def test_msiexec_command_unpacks_only(self):
+        command = core.msiexec_command(r"F:\ゲーム.msi", r"D:\My Games\x\files", "log.txt")
+        self.assertIn(r' /a "F:\ゲーム.msi" ', command)
+        self.assertIn(r'TARGETDIR="D:\My Games\x\files"', command)
+        self.assertNotIn(" /i ", command)
 
-    def test_box_paths(self):
-        box = r"C:\JPGames\Sandbox"
-        env = {"USERPROFILE": r"C:\Users\me"}
-        self.assertEqual(core.box_to_virtual(box + r"\drive\C\Game\g.exe", box, env),
-                         r"C:\Game\g.exe")
-        self.assertEqual(core.box_to_virtual(box + r"\user\current\Game\g.exe", box, env),
-                         r"C:\Users\me\Game\g.exe")
-        self.assertEqual(core.box_to_virtual(r"D:\x\g.exe", box, env), r"D:\x\g.exe")
-        with self.assertRaises(core.AppError):
-            core.box_to_virtual(box + r"\share\server\g.exe", box, env)
+    def test_iso_install_dismounts_and_keeps_disc(self):
+        disc = self.make("setup.exe", "game.msi")
+        iso = self.dir / "g.iso"
+        iso.write_bytes(b"iso")
+        ejected = []
 
-    def test_never_launches_outside_sandbox(self):
-        with self.assertRaises(core.AppError):
-            core.launch_command(None, "LEProc.exe", "g.exe", True)
-        with self.assertRaises(core.AppError):
-            core.launch_command("S", None, "g.exe", True)
-        cmd = core.launch_command("S", "LEProc.exe", "g.exe", True)
-        self.assertEqual(cmd[1:], ["/box:JPGameBox", "LEProc.exe", "g.exe"])
-        cmd = core.launch_command("S", None, "g.exe", False)
-        self.assertEqual(cmd[1:], ["/box:JPGameBox", "g.exe"])
+        def unpack(msi, target, log):
+            make_exe(Path(target) / "game.exe")
 
-    def test_library_backup_and_listing(self):
-        root = core.create_library(self.dir / "lib")
-        core.save_games(root, [{"name": "東方"}])
-        self.assertEqual(core.load_games(root)[0]["name"], "東方")
-        with self.assertRaises(core.AppError):
-            core.backup_saves(root)
-        (root / "Sandbox" / "save.dat").write_text("s")
-        with zipfile.ZipFile(core.backup_saves(root)) as zf:
-            self.assertEqual(zf.namelist(), ["save.dat"])
-        game = root / "Games" / "g"
-        game.mkdir()
-        (game / "game.EXE").touch()
-        (game / "unins000.exe").touch()
-        self.assertEqual([p.name for p in core.find_exes(game)], ["game.EXE"])
-        with self.assertRaises(core.AppError):
-            core.copy_folder(root, root / "Games")
+        with mock.patch.object(core, "mount_iso", lambda p: (disc, True)), \
+                mock.patch.object(core, "dismount_iso", ejected.append), \
+                mock.patch.object(core, "unpack_msi", unpack):
+            game = core.install_game(self.root, iso, "ゲーム", keep_disc=True)
+        self.assertEqual(ejected, [game["folder"] / "disc.iso"])
+        self.assertEqual(core.list_games(self.root)[0]["disc"], "disc.iso")
+
+    def test_failed_install_leaves_nothing(self):
+        disc = self.make("setup.exe", "game.msi")
+        with mock.patch.object(core, "unpack_msi",
+                               side_effect=core.AppError("nope")):
+            with self.assertRaises(core.AppError):
+                core.install_game(self.root, disc, "G")
+        self.assertEqual(self.leftovers(), [])
+
+    def test_add_choose_and_uninstall(self):
+        source = self.dir / "src"
+        make_exe(source / "game.exe", 0x8664)
+        (source / "readonly.dat").write_text("x")
+        (source / "readonly.dat").chmod(stat.S_IREAD)
+        game = core.install_game(self.root, source, "G")
+        core.set_program(game, core.find_exes(game["folder"])[0])
+        listed = core.list_games(self.root)[0]
+        self.assertEqual(Path(listed["exe"]).name, "game.exe")
+        self.assertFalse(listed["locale"])  # 64-bit
+        (game["folder"] / "files" / "readonly.dat").chmod(stat.S_IREAD)
+        core.uninstall(self.root, game["folder"])
+        self.assertEqual(self.leftovers(), [])
+        self.assertTrue((source / "game.exe").exists())
+
+    def test_uninstall_refuses_other_folders(self):
+        for target in (self.root, self.root / "Games", self.dir):
+            with self.assertRaises(core.AppError):
+                core.uninstall(self.root, target)
+        self.assertTrue(self.root.exists())
 
 
 if __name__ == "__main__":
