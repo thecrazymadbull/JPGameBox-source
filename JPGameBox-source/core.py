@@ -342,6 +342,25 @@ def find_locale_emulator(root):
     return None
 
 
+def download_file(url, dest, attempts=3, timeout=60):
+    """Download url to dest, retrying a dropped connection a few times.
+
+    Each attempt writes to a fresh temp file so a failed or partial attempt
+    never leaves a half-written file at dest.
+    """
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            return
+        except OSError as e:
+            last_error = e
+            dest.unlink(missing_ok=True)
+    raise AppError(
+        f"Could not download {url} after {attempts} tries: {last_error}") from last_error
+
+
 def ensure_locale_emulator(root):
     """Return LEProc.exe, downloading the official release the first time."""
     found = find_locale_emulator(root)
@@ -350,18 +369,21 @@ def ensure_locale_emulator(root):
     tools = Path(root) / "Tools"
     with tempfile.TemporaryDirectory(dir=tools) as tmp:
         archive = Path(tmp) / "le.zip"
-        try:
-            with urllib.request.urlopen(LE_URL, timeout=60) as r, open(archive, "wb") as f:
-                shutil.copyfileobj(r, f)
-        except OSError as e:
-            raise AppError(f"Could not download Locale Emulator: {e}") from e
+        download_file(LE_URL, archive)
         dest = tools / "LocaleEmulator"
         shutil.rmtree(dest, ignore_errors=True)
         extract_zip(archive, dest)
     found = find_locale_emulator(root)
     if not found:
-        raise AppError("Locale Emulator files are missing after download. Check "
-                       "whether your antivirus removed them.")
+        raise AppError(
+            "Locale Emulator's files are missing after download. Your antivirus "
+            "most likely quarantined or deleted them right after extraction -- "
+            "this is a well-known false positive for Locale Emulator because it "
+            "works by injecting a loader DLL into the game's process, which is "
+            "also what real malware does. Check your antivirus's quarantine/"
+            "history, restore LEProc.exe, LoaderDll.dll and LocaleEmulator.dll if "
+            "they're there, and add this library's Tools folder as an "
+            "antivirus exclusion so it stops happening.")
     return found
 
 

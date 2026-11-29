@@ -1,3 +1,4 @@
+import io
 import stat
 import struct
 import sys
@@ -123,6 +124,47 @@ class CoreTests(unittest.TestCase):
             with self.assertRaises(core.AppError):
                 core.uninstall(self.root, target)
         self.assertTrue(self.root.exists())
+
+    def test_download_file_retries_then_succeeds(self):
+        calls = []
+
+        def fake_urlopen(url, timeout=None):
+            calls.append(url)
+            if len(calls) < 3:
+                raise OSError("connection dropped")
+            return _FakeResponse(b"the-bytes")
+
+        dest = self.dir / "out.bin"
+        with mock.patch.object(core.urllib.request, "urlopen", fake_urlopen):
+            core.download_file("http://example/test", dest, attempts=3, timeout=1)
+        self.assertEqual(dest.read_bytes(), b"the-bytes")
+        self.assertEqual(len(calls), 3)
+
+    def test_download_file_fails_after_all_attempts_leaves_nothing(self):
+        def fake_urlopen(url, timeout=None):
+            raise OSError("connection dropped")
+
+        dest = self.dir / "out.bin"
+        with mock.patch.object(core.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(core.AppError):
+                core.download_file("http://example/test", dest, attempts=2, timeout=1)
+        self.assertFalse(dest.exists())
+
+
+class _FakeResponse:
+    """Stands in for the object urllib.request.urlopen() returns."""
+
+    def __init__(self, data):
+        self._data = io.BytesIO(data)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def read(self, size=-1):
+        return self._data.read(size)
 
 
 if __name__ == "__main__":
