@@ -119,6 +119,30 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.leftovers(), [])
         self.assertTrue((source / "game.exe").exists())
 
+    def test_copy_files_clears_read_only(self):
+        source = self.dir / "src2"
+        source.mkdir()
+        locked = source / "locked.dat"
+        locked.write_bytes(b"x")
+        locked.chmod(stat.S_IREAD)
+        dest = self.dir / "dest"
+        core.copy_files(source, dest)
+        copied = dest / "locked.dat"
+        self.assertTrue(copied.exists())
+        self.assertTrue(copied.stat().st_mode & stat.S_IWRITE)
+
+    def test_find_exes_skips_bundled_installers(self):
+        folder = self.make(
+            "Game/game.exe",
+            "Game/AUTORUN.EXE",
+            "Game/DXSETUP.exe",
+            "Game/vcredist_x86.exe",
+            "Game/dotnetfx.exe",
+            "Game/oalinst.exe",
+            "Game/unins000.exe",
+        )
+        self.assertEqual([p.name for p in core.find_exes(folder)], ["game.exe"])
+
     def test_uninstall_refuses_other_folders(self):
         for target in (self.root, self.root / "Games", self.dir):
             with self.assertRaises(core.AppError):

@@ -25,6 +25,11 @@ ZIPs and folders with a ready-to-run game are copied.
 - Saves a game writes outside its folder (Documents, AppData, registry) are not
   removed by Uninstall.
 - Only `.iso` disc images. Multi-disc and copy-protected games may not work.
+  Many older rips come as `.bin`/`.cue`, `.mdf`/`.mds`, `.img`, `.ccd` or `.nrg`
+  instead -- those are refused outright rather than half-working, so convert
+  the disc image to `.iso` first (free tools such as ImgBurn can do this,
+  pick "Write image file to disc image" and choose ISO as the output) and
+  add the result here.
 - Japanese locale is for 32-bit games only.
 - The exe is unsigned, so SmartScreen may warn.
 

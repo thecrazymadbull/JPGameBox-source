@@ -149,14 +149,29 @@ def extract_zip(archive, dest, password=""):
 
 
 def copy_files(source, dest):
-    shutil.copytree(source, dest)
-    for f in Path(dest).rglob("*"):
-        if f.is_file():
-            f.chmod(f.stat().st_mode | stat.S_IWRITE)
+    """Copy a game's files, clearing the read-only bit discs often leave on.
+
+    Unlocking each file as it's copied, instead of walking the whole tree a
+    second time afterward, matters for real installs: a voice-heavy visual
+    novel or RPG can easily be tens of thousands of files, so skipping a
+    second full directory walk is a real difference in install time, not
+    just a style choice.
+    """
+    def copy_and_unlock(src, dst):
+        shutil.copy2(src, dst)
+        os.chmod(dst, os.stat(dst).st_mode | stat.S_IWRITE)
+    shutil.copytree(source, dest, copy_function=copy_and_unlock)
 
 
 def find_exes(folder):
-    skip = ("unins", "アンインストール", "instmsi")
+    # Besides uninstallers, skip the redistributable installers and the
+    # autorun launcher that ride along on almost every older Japanese PC
+    # game disc (DirectX, Visual C++/.NET runtimes, OpenAL, QuickTime...).
+    # None of these start the actual game, so leaving them out keeps the
+    # "pick the program that starts this game" list honest and short.
+    skip = ("unins", "アンインストール", "instmsi", "autorun",
+            "dxsetup", "dxwebsetup", "vcredist", "dotnetfx",
+            "oalinst", "quicktimeinstaller", "wmfdist")
     found = [p for p in Path(folder).rglob("*")
              if p.is_file() and p.suffix.lower() == ".exe"
              and not p.name.lower().startswith(skip)]
