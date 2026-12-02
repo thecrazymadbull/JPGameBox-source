@@ -21,7 +21,7 @@ from pathlib import Path, PurePosixPath
 
 LE_URL = ("https://github.com/xupefei/Locale-Emulator/releases/download/"
           "v2.5.0.1/Locale.Emulator.2.5.0.1.zip")
-LE_FILES = ("LEProc.exe", "LoaderDll.dll", "LocaleEmulator.dll")
+LE_FILES = ("LEProc.exe", "LoaderDll.dll", "LocaleEmulator.dll", "LECommonLibrary.dll")
 UNSUPPORTED_DISCS = (".mdf", ".mds", ".bin", ".cue", ".img", ".ccd", ".nrg")
 
 
@@ -396,9 +396,13 @@ def ensure_locale_emulator(root):
             "this is a well-known false positive for Locale Emulator because it "
             "works by injecting a loader DLL into the game's process, which is "
             "also what real malware does. Check your antivirus's quarantine/"
-            "history, restore LEProc.exe, LoaderDll.dll and LocaleEmulator.dll if "
-            "they're there, and add this library's Tools folder as an "
-            "antivirus exclusion so it stops happening.")
+            "history, restore LEProc.exe, LoaderDll.dll, LocaleEmulator.dll and "
+            "LECommonLibrary.dll if they're there, and add this library's Tools "
+            "folder as an antivirus exclusion so it stops happening. Even one of "
+            "these files missing can break Japanese locale emulation without any "
+            "obvious error -- a game can still launch, just without the locale "
+            "actually applied, so garbled/mojibake text in-game is worth checking "
+            "against this before assuming it's something else.")
     return found
 
 

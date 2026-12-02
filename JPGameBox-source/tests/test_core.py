@@ -131,6 +131,19 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(copied.exists())
         self.assertTrue(copied.stat().st_mode & stat.S_IWRITE)
 
+    def test_find_locale_emulator_requires_all_files(self):
+        le = self.root / "Tools" / "LocaleEmulator"
+        le.mkdir(parents=True)
+        for name in ("LEProc.exe", "LoaderDll.dll", "LocaleEmulator.dll"):
+            (le / name).write_bytes(b"x")
+        # LECommonLibrary.dll missing: LEProc.exe can still launch a game
+        # without it, it just silently fails to apply any locale emulation
+        # at all (no error, no dialog -- the game just runs unemulated).
+        # An install missing it must not be reported as usable.
+        self.assertIsNone(core.find_locale_emulator(self.root))
+        (le / "LECommonLibrary.dll").write_bytes(b"x")
+        self.assertEqual(core.find_locale_emulator(self.root), le / "LEProc.exe")
+
     def test_find_exes_skips_bundled_installers(self):
         folder = self.make(
             "Game/game.exe",
