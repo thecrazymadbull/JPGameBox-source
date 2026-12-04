@@ -1,0 +1,38 @@
+# UTF-8
+#
+# Version resource embedded into JPGameBox.exe by PyInstaller's --version-file.
+#
+# An exe with no CompanyName/FileDescription/ProductVersion etc. is a weak
+# heuristic signal on its own, and it's one of several small things that
+# nudge a build toward "looks like every other nameless dropper" in AV
+# engines' eyes. This doesn't make the exe trusted by itself, but it's a
+# real, honest description of what the file is -- which is what this
+# resource is for. Bump the version numbers below when you cut a release.
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 0, 0, 0),
+    prodvers=(1, 0, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+      StringTable(
+        u'040904B0',
+        [StringStruct(u'CompanyName', u'JP Game Box project'),
+        StringStruct(u'FileDescription', u'JP Game Box - library and launcher for older Japanese PC games'),
+        StringStruct(u'FileVersion', u'1.0.0.0'),
+        StringStruct(u'InternalName', u'JPGameBox'),
+        StringStruct(u'LegalCopyright', u'See the project repository for license terms.'),
+        StringStruct(u'OriginalFilename', u'JPGameBox.exe'),
+        StringStruct(u'ProductName', u'JP Game Box'),
+        StringStruct(u'ProductVersion', u'1.0.0.0')])
+      ]),
+    VarFileInfo([VarStruct(u'Translation', [1033, 1200])])
+  ]
+)

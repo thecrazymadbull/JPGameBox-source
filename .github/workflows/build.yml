@@ -29,18 +29,34 @@ jobs:
       - name: Build exe
         run: |
           python -m pip install pyinstaller==6.11.1 tkinterdnd2==0.7.0
-          python -m PyInstaller --onefile --windowed --name JPGameBox app.py
+          python -m PyInstaller --onedir --windowed --name JPGameBox --version-file version_info.txt app.py
 
+      # --onedir instead of --onefile: a onefile exe unpacks itself into %TEMP%
+      # on every launch, which is exactly the behavior pattern most heuristic
+      # AV engines flag on sight. A plain folder with the exe next to its
+      # libraries has none of that self-extracting behavior, so it is far
+      # less often quarantined. It is also how PyInstaller's own docs say to
+      # ship something you don't want flagged.
       - name: Check that the exe starts
         shell: pwsh
         run: |
-          $p = Start-Process dist/JPGameBox.exe -ArgumentList "--smoke-test" -Wait -PassThru
+          $p = Start-Process dist/JPGameBox/JPGameBox.exe -ArgumentList "--smoke-test" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Smoke test failed with code $($p.ExitCode)" }
+
+      - name: Package and checksum
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/JPGameBox/* -DestinationPath dist/JPGameBox.zip
+          $hash = Get-FileHash dist/JPGameBox.zip -Algorithm SHA256
+          "$($hash.Hash) *JPGameBox.zip" | Set-Content dist/JPGameBox.zip.sha256
+          Write-Host "SHA256: $($hash.Hash)"
 
       - uses: actions/upload-artifact@v6
         with:
           name: JPGameBox
-          path: JPGameBox-source/dist/JPGameBox.exe
+          path: |
+            JPGameBox-source/dist/JPGameBox.zip
+            JPGameBox-source/dist/JPGameBox.zip.sha256
           if-no-files-found: error
 
       - name: Publish release
@@ -48,4 +64,4 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME dist/JPGameBox.exe --generate-notes
+        run: gh release create $env:GITHUB_REF_NAME dist/JPGameBox.zip dist/JPGameBox.zip.sha256 --generate-notes

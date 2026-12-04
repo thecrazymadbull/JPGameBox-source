@@ -21,7 +21,7 @@ from pathlib import Path, PurePosixPath
 
 LE_URL = ("https://github.com/xupefei/Locale-Emulator/releases/download/"
           "v2.5.0.1/Locale.Emulator.2.5.0.1.zip")
-LE_FILES = ("LEProc.exe", "LoaderDll.dll", "LocaleEmulator.dll")
+LE_FILES = ("LEProc.exe", "LoaderDll.dll", "LocaleEmulator.dll", "LECommonLibrary.dll")
 UNSUPPORTED_DISCS = (".mdf", ".mds", ".bin", ".cue", ".img", ".ccd", ".nrg")
 
 
@@ -149,14 +149,29 @@ def extract_zip(archive, dest, password=""):
 
 
 def copy_files(source, dest):
-    shutil.copytree(source, dest)
-    for f in Path(dest).rglob("*"):
-        if f.is_file():
-            f.chmod(f.stat().st_mode | stat.S_IWRITE)
+    """Copy a game's files, clearing the read-only bit discs often leave on.
+
+    Unlocking each file as it's copied, instead of walking the whole tree a
+    second time afterward, matters for real installs: a voice-heavy visual
+    novel or RPG can easily be tens of thousands of files, so skipping a
+    second full directory walk is a real difference in install time, not
+    just a style choice.
+    """
+    def copy_and_unlock(src, dst):
+        shutil.copy2(src, dst)
+        os.chmod(dst, os.stat(dst).st_mode | stat.S_IWRITE)
+    shutil.copytree(source, dest, copy_function=copy_and_unlock)
 
 
 def find_exes(folder):
-    skip = ("unins", "アンインストール", "instmsi")
+    # Besides uninstallers, skip the redistributable installers and the
+    # autorun launcher that ride along on almost every older Japanese PC
+    # game disc (DirectX, Visual C++/.NET runtimes, OpenAL, QuickTime...).
+    # None of these start the actual game, so leaving them out keeps the
+    # "pick the program that starts this game" list honest and short.
+    skip = ("unins", "アンインストール", "instmsi", "autorun",
+            "dxsetup", "dxwebsetup", "vcredist", "dotnetfx",
+            "oalinst", "quicktimeinstaller", "wmfdist")
     found = [p for p in Path(folder).rglob("*")
              if p.is_file() and p.suffix.lower() == ".exe"
              and not p.name.lower().startswith(skip)]
@@ -342,6 +357,25 @@ def find_locale_emulator(root):
     return None
 
 
+def download_file(url, dest, attempts=3, timeout=60):
+    """Download url to dest, retrying a dropped connection a few times.
+
+    Each attempt writes to a fresh temp file so a failed or partial attempt
+    never leaves a half-written file at dest.
+    """
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            return
+        except OSError as e:
+            last_error = e
+            dest.unlink(missing_ok=True)
+    raise AppError(
+        f"Could not download {url} after {attempts} tries: {last_error}") from last_error
+
+
 def ensure_locale_emulator(root):
     """Return LEProc.exe, downloading the official release the first time."""
     found = find_locale_emulator(root)
@@ -350,18 +384,25 @@ def ensure_locale_emulator(root):
     tools = Path(root) / "Tools"
     with tempfile.TemporaryDirectory(dir=tools) as tmp:
         archive = Path(tmp) / "le.zip"
-        try:
-            with urllib.request.urlopen(LE_URL, timeout=60) as r, open(archive, "wb") as f:
-                shutil.copyfileobj(r, f)
-        except OSError as e:
-            raise AppError(f"Could not download Locale Emulator: {e}") from e
+        download_file(LE_URL, archive)
         dest = tools / "LocaleEmulator"
         shutil.rmtree(dest, ignore_errors=True)
         extract_zip(archive, dest)
     found = find_locale_emulator(root)
     if not found:
-        raise AppError("Locale Emulator files are missing after download. Check "
-                       "whether your antivirus removed them.")
+        raise AppError(
+            "Locale Emulator's files are missing after download. Your antivirus "
+            "most likely quarantined or deleted them right after extraction -- "
+            "this is a well-known false positive for Locale Emulator because it "
+            "works by injecting a loader DLL into the game's process, which is "
+            "also what real malware does. Check your antivirus's quarantine/"
+            "history, restore LEProc.exe, LoaderDll.dll, LocaleEmulator.dll and "
+            "LECommonLibrary.dll if they're there, and add this library's Tools "
+            "folder as an antivirus exclusion so it stops happening. Even one of "
+            "these files missing can break Japanese locale emulation without any "
+            "obvious error -- a game can still launch, just without the locale "
+            "actually applied, so garbled/mojibake text in-game is worth checking "
+            "against this before assuming it's something else.")
     return found
 
 

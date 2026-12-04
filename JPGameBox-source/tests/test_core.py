@@ -1,3 +1,4 @@
+import io
 import stat
 import struct
 import sys
@@ -118,11 +119,89 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.leftovers(), [])
         self.assertTrue((source / "game.exe").exists())
 
+    def test_copy_files_clears_read_only(self):
+        source = self.dir / "src2"
+        source.mkdir()
+        locked = source / "locked.dat"
+        locked.write_bytes(b"x")
+        locked.chmod(stat.S_IREAD)
+        dest = self.dir / "dest"
+        core.copy_files(source, dest)
+        copied = dest / "locked.dat"
+        self.assertTrue(copied.exists())
+        self.assertTrue(copied.stat().st_mode & stat.S_IWRITE)
+
+    def test_find_locale_emulator_requires_all_files(self):
+        le = self.root / "Tools" / "LocaleEmulator"
+        le.mkdir(parents=True)
+        for name in ("LEProc.exe", "LoaderDll.dll", "LocaleEmulator.dll"):
+            (le / name).write_bytes(b"x")
+        # LECommonLibrary.dll missing: LEProc.exe can still launch a game
+        # without it, it just silently fails to apply any locale emulation
+        # at all (no error, no dialog -- the game just runs unemulated).
+        # An install missing it must not be reported as usable.
+        self.assertIsNone(core.find_locale_emulator(self.root))
+        (le / "LECommonLibrary.dll").write_bytes(b"x")
+        self.assertEqual(core.find_locale_emulator(self.root), le / "LEProc.exe")
+
+    def test_find_exes_skips_bundled_installers(self):
+        folder = self.make(
+            "Game/game.exe",
+            "Game/AUTORUN.EXE",
+            "Game/DXSETUP.exe",
+            "Game/vcredist_x86.exe",
+            "Game/dotnetfx.exe",
+            "Game/oalinst.exe",
+            "Game/unins000.exe",
+        )
+        self.assertEqual([p.name for p in core.find_exes(folder)], ["game.exe"])
+
     def test_uninstall_refuses_other_folders(self):
         for target in (self.root, self.root / "Games", self.dir):
             with self.assertRaises(core.AppError):
                 core.uninstall(self.root, target)
         self.assertTrue(self.root.exists())
+
+    def test_download_file_retries_then_succeeds(self):
+        calls = []
+
+        def fake_urlopen(url, timeout=None):
+            calls.append(url)
+            if len(calls) < 3:
+                raise OSError("connection dropped")
+            return _FakeResponse(b"the-bytes")
+
+        dest = self.dir / "out.bin"
+        with mock.patch.object(core.urllib.request, "urlopen", fake_urlopen):
+            core.download_file("http://example/test", dest, attempts=3, timeout=1)
+        self.assertEqual(dest.read_bytes(), b"the-bytes")
+        self.assertEqual(len(calls), 3)
+
+    def test_download_file_fails_after_all_attempts_leaves_nothing(self):
+        def fake_urlopen(url, timeout=None):
+            raise OSError("connection dropped")
+
+        dest = self.dir / "out.bin"
+        with mock.patch.object(core.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(core.AppError):
+                core.download_file("http://example/test", dest, attempts=2, timeout=1)
+        self.assertFalse(dest.exists())
+
+
+class _FakeResponse:
+    """Stands in for the object urllib.request.urlopen() returns."""
+
+    def __init__(self, data):
+        self._data = io.BytesIO(data)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def read(self, size=-1):
+        return self._data.read(size)
 
 
 if __name__ == "__main__":

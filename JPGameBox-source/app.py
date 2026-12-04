@@ -141,6 +141,8 @@ class App:
                 outcome.append((False, e))
 
         def poll():
+            if not self.window.winfo_exists():
+                return  # the window was closed while this job was running
             if not outcome:
                 self.window.after(100, poll)
                 return
